@@ -191,6 +191,38 @@ mod tests {
         assert!(loaded.last_successful_sync_at.is_none());
     }
 
+    /// The workflow must detect a private checkpoint without opening it or changing its mode.
+    #[cfg(unix)]
+    #[test]
+    fn actions_detects_missing_and_private_checkpoints() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync state/state.json");
+        let probe = || {
+            let output = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            let status = Command::new("sh")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/.github/scripts/check-sync-state.sh"
+                ))
+                .env("STATE_PATH", &path)
+                .env("GITHUB_OUTPUT", output.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            fs::read_to_string(output.path()).unwrap()
+        };
+
+        assert_eq!(probe(), "present=false\n");
+        State::default().save(&path).unwrap();
+        assert_eq!(probe(), "present=true\n");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        assert_eq!(probe(), "present=true\n");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0);
+    }
+
     #[test]
     fn invalid_state_file_returns_parse_error() {
         let dir = tempfile::tempdir().expect("tempdir");

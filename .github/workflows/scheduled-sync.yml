@@ -29,6 +29,7 @@ jobs:
         run: echo "SYNC_RETRY_DEADLINE=$(date -u -d '+5 hours' +%s)" >> "$GITHUB_ENV"
 
       - name: Checkout
+        id: checkout
         uses: actions/checkout@v6
 
       - name: Restore Cargo cache
@@ -50,9 +51,13 @@ jobs:
           restore-keys: |
             pinterest-saves-to-evernote-state-
 
+      - name: Check for restored sync state
+        id: restored-state
+        run: sh .github/scripts/check-sync-state.sh
+
       - name: Find the latest sync checkpoint if the cache was evicted
         id: checkpoint
-        if: hashFiles('state/state.json') == ''
+        if: steps.restored-state.outputs.present == 'false'
         uses: actions/github-script@v8
         with:
           script: |
@@ -115,8 +120,13 @@ jobs:
           MAX_PIN_COMMENTS: ${{ vars.MAX_PIN_COMMENTS }}
           DRY_RUN: ${{ vars.DRY_RUN }}
 
+      - name: Check for sync state to save
+        id: state-to-save
+        if: always() && steps.checkout.outcome == 'success'
+        run: sh .github/scripts/check-sync-state.sh
+
       - name: Save sync state
-        if: always() && hashFiles('state/state.json') != ''
+        if: always() && steps.state-to-save.outputs.present == 'true'
         uses: actions/cache/save@v5
         with:
           path: state
