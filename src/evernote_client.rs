@@ -1,8 +1,10 @@
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, TimeDelta, Utc};
+use evernote::errors::{EDAMSystemException, EDAMUserException};
 use evernote::note_store::{NoteStoreSyncClient, TNoteStoreSyncClient};
 use evernote::types::{self, NoteAttributes, ResourceAttributes};
 use evernote::user_store::{
@@ -14,8 +16,8 @@ use thrift::transport::{ReadHalf, TIoChannel, WriteHalf};
 
 use crate::CLIENT_NAME;
 use crate::image::DownloadedImage;
+use crate::retry::retry_after;
 
-const DEFAULT_USER_STORE_URL: &str = "https://www.evernote.com/edam/user";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 type InputProtocol<C> = TBinaryInputProtocol<ReadHalf<ThriftHttpChannel<C>>>;
@@ -32,6 +34,9 @@ pub trait ThriftHttpClient: Clone + Send + Sync + 'static {
 #[derive(Clone)]
 pub struct ReqwestThriftHttpClient {
     client: ReqwestClient,
+    // The Thrift transport converts HTTP failures into strings. Keep the
+    // server's deadline available to the caller of this lookup.
+    retry_at: Arc<Mutex<Option<DateTime<Utc>>>>,
 }
 
 impl ReqwestThriftHttpClient {
@@ -42,7 +47,10 @@ impl ReqwestThriftHttpClient {
             .pool_max_idle_per_host(2)
             .build()
             .context("failed to build Evernote HTTP client")?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            retry_at: Arc::default(),
+        })
     }
 }
 
@@ -54,9 +62,18 @@ impl ThriftHttpClient for ReqwestThriftHttpClient {
             .header(reqwest::header::CONTENT_TYPE, "application/x-thrift")
             .body(body)
             .send()
-            .map_err(|error| format!("Evernote request failed: {error}"))?
-            .error_for_status()
-            .map_err(|error| format!("Evernote returned an HTTP error: {error}"))?;
+            .map_err(|error| format!("Evernote request failed: {}", error.without_url()))?;
+        if let Err(error) = response.error_for_status_ref() {
+            *self
+                .retry_at
+                .lock()
+                .map_err(|_| "Evernote retry time unavailable")? =
+                retry_after(response.headers(), SystemTime::now());
+            return Err(format!(
+                "Evernote returned an HTTP error: {}",
+                error.without_url()
+            ));
+        }
 
         response
             .bytes()
@@ -65,14 +82,119 @@ impl ThriftHttpClient for ReqwestThriftHttpClient {
     }
 }
 
+/// Resume the failing read without rechecking a protocol version already accepted in this run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UserStoreMethod {
+    CheckVersion,
+    GetUserUrls,
+}
+
+impl UserStoreMethod {
+    fn name(self) -> &'static str {
+        match self {
+            Self::CheckVersion => "checkVersion",
+            Self::GetUserUrls => "getUserUrls",
+        }
+    }
+}
+
+/// Result of a read-only UserStore check. Only a successful lookup enables note writes.
+pub enum UserStoreLookup {
+    Found(String),
+    Retry {
+        method: UserStoreMethod,
+        reason: String,
+        retry_at: Option<DateTime<Utc>>,
+    },
+}
+
+/// Resolve this account's NoteStore endpoint once per sync using a fresh Thrift session.
+pub fn lookup_note_store_url(
+    user_store_url: String,
+    token: String,
+    start_at: UserStoreMethod,
+) -> Result<UserStoreLookup> {
+    let http = ReqwestThriftHttpClient::new()?;
+    let (input, output) = thrift_protocols(user_store_url, http.clone())?;
+    let mut client = UserStoreSyncClient::new(input, output);
+    if start_at == UserStoreMethod::CheckVersion {
+        match client.check_version(
+            CLIENT_NAME.to_string(),
+            EDAM_VERSION_MAJOR,
+            EDAM_VERSION_MINOR,
+        ) {
+            Ok(true) => (),
+            Ok(false) => anyhow::bail!("Evernote EDAM protocol version is not supported"),
+            Err(error) => return Ok(lookup_failure(UserStoreMethod::CheckVersion, error, &http)),
+        }
+    }
+    let urls = match client.get_user_urls(token) {
+        Ok(urls) => urls,
+        Err(error) => return Ok(lookup_failure(UserStoreMethod::GetUserUrls, error, &http)),
+    };
+    match urls.note_store_url.filter(|url| !url.trim().is_empty()) {
+        Some(url) => Ok(UserStoreLookup::Found(url)),
+        None => Ok(UserStoreLookup::Retry {
+            method: UserStoreMethod::GetUserUrls,
+            reason: "getUserUrls returned an empty NoteStore URL".into(),
+            retry_at: None,
+        }),
+    }
+}
+
+/// Extract EDAM error codes and rate limits without logging tokens or exception parameters.
+fn lookup_failure(
+    method: UserStoreMethod,
+    error: thrift::Error,
+    http: &ReqwestThriftHttpClient,
+) -> UserStoreLookup {
+    let name = method.name();
+    let mut retry_at = http.retry_at.lock().ok().and_then(|guard| *guard);
+    let mut reason = format!("{name}: {error}");
+    if let thrift::Error::User(cause) = error {
+        if let Some(exception) = cause.downcast_ref::<EDAMUserException>() {
+            reason = format!(
+                "{name}: EDAMUserException (code {})",
+                exception.error_code.0
+            );
+        } else if let Some(exception) = cause.downcast_ref::<EDAMSystemException>() {
+            reason = format!(
+                "{name}: EDAMSystemException (code {})",
+                exception.error_code.0
+            );
+            if let Some(seconds) = exception.rate_limit_duration.filter(|seconds| *seconds > 0) {
+                retry_at = retry_at.max(Some(Utc::now() + TimeDelta::seconds(i64::from(seconds))));
+            }
+        }
+    }
+    UserStoreLookup::Retry {
+        method,
+        reason,
+        retry_at,
+    }
+}
+
+/// Pair the binary protocols over one request/response channel for either Evernote store.
+fn thrift_protocols<C: ThriftHttpClient>(
+    endpoint: String,
+    http: C,
+) -> Result<(InputProtocol<C>, OutputProtocol<C>)> {
+    let (read, write) = ThriftHttpChannel::new(endpoint, http)
+        .split()
+        .context("failed to initialize Evernote transport")?;
+    Ok((
+        TBinaryInputProtocol::new(read, true),
+        TBinaryOutputProtocol::new(write, true),
+    ))
+}
+
 #[derive(Clone)]
 pub struct EvernoteClient<C = ReqwestThriftHttpClient>
 where
     C: ThriftHttpClient,
 {
     token: String,
-    user_store_url: String,
-    note_store_url: Arc<Mutex<Option<String>>>,
+    note_store_url: String,
     notebook_guid: Arc<Mutex<Option<String>>>,
     notebook_name: Option<String>,
     tags: Vec<String>,
@@ -82,15 +204,13 @@ where
 impl EvernoteClient<ReqwestThriftHttpClient> {
     pub fn new(
         token: impl Into<String>,
-        user_store_url: Option<String>,
-        note_store_url: Option<String>,
+        note_store_url: String,
         notebook_guid: Option<String>,
         notebook_name: Option<String>,
         tags: Vec<String>,
     ) -> Result<Self> {
         Ok(Self::with_http_client(
             token,
-            user_store_url.unwrap_or_else(|| DEFAULT_USER_STORE_URL.to_string()),
             note_store_url,
             notebook_guid,
             notebook_name,
@@ -106,8 +226,7 @@ where
 {
     pub fn with_http_client(
         token: impl Into<String>,
-        user_store_url: impl Into<String>,
-        note_store_url: Option<String>,
+        note_store_url: String,
         notebook_guid: Option<String>,
         notebook_name: Option<String>,
         tags: Vec<String>,
@@ -115,8 +234,7 @@ where
     ) -> Self {
         Self {
             token: token.into(),
-            user_store_url: user_store_url.into(),
-            note_store_url: Arc::new(Mutex::new(note_store_url)),
+            note_store_url,
             notebook_guid: Arc::new(Mutex::new(notebook_guid)),
             notebook_name,
             tags,
@@ -222,71 +340,11 @@ where
         }
     }
 
-    fn user_store_client(
-        &self,
-    ) -> Result<UserStoreSyncClient<InputProtocol<C>, OutputProtocol<C>>> {
-        let channel = ThriftHttpChannel::new(self.user_store_url.clone(), self.http.clone());
-        let (read, write) = channel.split().map_err(|error| {
-            anyhow!("failed to initialize Evernote UserStore transport: {error}")
-        })?;
-        Ok(UserStoreSyncClient::new(
-            TBinaryInputProtocol::new(read, true),
-            TBinaryOutputProtocol::new(write, true),
-        ))
-    }
-
     fn note_store_client(
         &self,
     ) -> Result<NoteStoreSyncClient<InputProtocol<C>, OutputProtocol<C>>> {
-        let note_store_url = self.note_store_url()?;
-        let channel = ThriftHttpChannel::new(note_store_url, self.http.clone());
-        let (read, write) = channel.split().map_err(|error| {
-            anyhow!("failed to initialize Evernote NoteStore transport: {error}")
-        })?;
-        Ok(NoteStoreSyncClient::new(
-            TBinaryInputProtocol::new(read, true),
-            TBinaryOutputProtocol::new(write, true),
-        ))
-    }
-
-    fn note_store_url(&self) -> Result<String> {
-        if let Some(url) = self
-            .note_store_url
-            .lock()
-            .map_err(|_| anyhow!("Evernote NoteStore URL cache is poisoned"))?
-            .clone()
-        {
-            return Ok(url);
-        }
-
-        // The NoteStore URL is account-specific. If the user did not provide it,
-        // discover it once through UserStore and cache it for the process lifetime.
-        let mut client = self.user_store_client()?;
-        let version_ok = client
-            .check_version(
-                CLIENT_NAME.to_string(),
-                EDAM_VERSION_MAJOR,
-                EDAM_VERSION_MINOR,
-            )
-            .map_err(|error| anyhow!("Evernote UserStore API error: {error}"))?;
-        if !version_ok {
-            return Err(anyhow!("Evernote EDAM protocol version is not supported"));
-        }
-
-        let urls = client
-            .get_user_urls(self.token.clone())
-            .map_err(|error| anyhow!("Evernote UserStore API error: {error}"))?;
-        let note_store_url = urls
-            .note_store_url
-            .filter(|url| !url.trim().is_empty())
-            .ok_or_else(|| anyhow!("Evernote did not return a NoteStore URL"))?;
-
-        *self
-            .note_store_url
-            .lock()
-            .map_err(|_| anyhow!("Evernote NoteStore URL cache is poisoned"))? =
-            Some(note_store_url.clone());
-        Ok(note_store_url)
+        let (input, output) = thrift_protocols(self.note_store_url.clone(), self.http.clone())?;
+        Ok(NoteStoreSyncClient::new(input, output))
     }
 }
 

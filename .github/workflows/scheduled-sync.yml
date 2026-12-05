@@ -26,7 +26,7 @@ jobs:
 
     steps:
       - name: Reserve time for saving sync state
-        run: echo "GEMINI_RETRY_DEADLINE=$(date -u -d '+5 hours' +%s)" >> "$GITHUB_ENV"
+        run: echo "SYNC_RETRY_DEADLINE=$(date -u -d '+5 hours' +%s)" >> "$GITHUB_ENV"
 
       - name: Checkout
         uses: actions/checkout@v6

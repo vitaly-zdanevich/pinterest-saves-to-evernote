@@ -1,45 +1,16 @@
 use std::time::Duration;
 
 use chrono::TimeDelta;
-use evernote::note_store::{NoteStoreCreateNoteArgs, NoteStoreCreateNoteResult};
-use evernote::types::Note;
+use evernote::note_store::NoteStoreCreateNoteArgs;
 use serde_json::{Value, json};
-use thrift::protocol::{
-    TBinaryInputProtocol, TBinaryOutputProtocol, TInputProtocol, TMessageIdentifier, TMessageType,
-    TOutputProtocol,
-};
+use thrift::protocol::{TBinaryInputProtocol, TInputProtocol};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use super::test_support::created_note;
 use super::*;
 use crate::config::{PinterestFetchMode, tests::settings_with_refresh_parts};
 use crate::gemini::ThinkingLevel;
-
-/// Return the same Thrift reply that Evernote sends for a successful createNote.
-fn created_note() -> Vec<u8> {
-    let mut body = Vec::new();
-    let mut protocol = TBinaryOutputProtocol::new(&mut body, true);
-    protocol
-        .write_message_begin(&TMessageIdentifier::new(
-            "createNote",
-            TMessageType::Reply,
-            1,
-        ))
-        .unwrap();
-    NoteStoreCreateNoteResult {
-        result_value: Some(Note {
-            guid: Some("fixture-note".into()),
-            ..Note::default()
-        }),
-        user_exception: None,
-        system_exception: None,
-        not_found_exception: None,
-    }
-    .write_to_out_protocol(&mut protocol)
-    .unwrap();
-    protocol.write_message_end().unwrap();
-    body
-}
 
 /// A baseline skips model calls, while a dry-run analyzes without creating notes or changing state.
 #[tokio::test]

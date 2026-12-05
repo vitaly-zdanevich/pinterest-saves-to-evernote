@@ -23,7 +23,7 @@ This project does not sell data, use data for advertising, or send data to any a
 
 This project does not operate a hosted server.
 
-If you run it through GitHub Actions, credentials are stored in your own GitHub repository secrets, and sync state is stored in your own GitHub Actions cache or artifacts. The sync state contains processed Pin IDs and timestamps. With Gemini enabled, it also holds pending Pin metadata, including image URLs, and any generated descriptions and tags until the corresponding notes are created. People with access to the workflow artifacts can read this state.
+If you run it through GitHub Actions, credentials are stored in your own GitHub repository secrets, and sync state is stored in your own GitHub Actions cache or artifacts. The sync state contains processed Pin IDs, timestamps and pending Pin metadata, including image URLs. With Gemini enabled, it also holds any generated descriptions and tags until the corresponding notes are created. People with access to the workflow artifacts can read this state.
 
 Pinterest and Evernote tokens may also be stored locally if you run the tool on your own machine.
 

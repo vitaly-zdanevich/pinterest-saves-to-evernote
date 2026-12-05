@@ -4,6 +4,7 @@ mod gemini;
 mod image;
 mod note;
 mod pinterest;
+mod retry;
 mod state;
 mod sync;
 

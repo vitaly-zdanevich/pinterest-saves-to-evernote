@@ -11,10 +11,18 @@ use crate::pinterest::SavedPin;
 
 /// Snapshot of a discovered pin, retained until Evernote confirms note creation.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PendingPin {
     pub saved: SavedPin,
+    /// Older checkpoints only queued pins when Gemini was enabled.
+    #[serde(default = "previously_required_gemini")]
+    pub requires_gemini: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<ImageAnalysis>,
+}
+
+fn previously_required_gemini() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -29,6 +37,9 @@ pub struct State {
     /// Earliest next attempt after our backoff or Google's Retry-After deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_retry_at: Option<DateTime<Utc>>,
+    /// A UserStore outage or rate limit can outlast the current runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_store_retry_at: Option<DateTime<Utc>>,
     /// Set on the first successful baseline/import run.
     pub initialized_at: Option<DateTime<Utc>>,
     /// Updated after a successful sync, including runs with no new pins.
@@ -87,9 +98,10 @@ impl State {
     }
 
     /// Preserve the first image snapshot across feed changes and fill missing images.
-    pub fn enqueue(&mut self, saved: SavedPin) {
+    pub fn enqueue(&mut self, saved: SavedPin, requires_gemini: bool) {
         let id = saved.pin.id.clone();
         if let Some(pending) = self.pending_pins.get_mut(&id) {
+            pending.requires_gemini |= requires_gemini;
             if pending.saved.pin.best_image_url().is_none() {
                 pending.saved = saved;
             }
@@ -98,6 +110,7 @@ impl State {
                 id,
                 PendingPin {
                     saved,
+                    requires_gemini,
                     analysis: None,
                 },
             );
@@ -126,11 +139,24 @@ mod tests {
             }))
             .unwrap()
         };
-        state.enqueue(saved(serde_json::Value::Null));
-        state.enqueue(saved(
-            serde_json::json!({"url":"https://example.com/original.jpg"}),
-        ));
-        state.enqueue(saved(serde_json::Value::Null));
+        state.enqueue(saved(serde_json::Value::Null), false);
+        state.enqueue(
+            saved(serde_json::json!({"url":"https://example.com/original.jpg"})),
+            true,
+        );
+        state.enqueue(saved(serde_json::Value::Null), false);
+        assert!(state.pending_pins["new"].requires_gemini);
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        legacy["pendingPins"]["new"]
+            .as_object_mut()
+            .unwrap()
+            .remove("requiresGemini");
+        assert!(
+            serde_json::from_value::<State>(legacy)
+                .unwrap()
+                .pending_pins["new"]
+                .requires_gemini
+        );
         assert_eq!(
             state.pending_pins["new"].saved.pin.best_image_url(),
             Some("https://example.com/original.jpg")

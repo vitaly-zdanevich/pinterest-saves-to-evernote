@@ -6,7 +6,9 @@ use tokio::task;
 use tracing::{info, warn};
 
 use crate::config::Settings;
-use crate::evernote_client::EvernoteClient;
+use crate::evernote_client::{
+    EvernoteClient, UserStoreLookup, UserStoreMethod, lookup_note_store_url,
+};
 use crate::gemini::{AnalysisOutcome, GeminiClient};
 use crate::image::{DownloadedImage, ImageDownloader};
 use crate::note;
@@ -25,18 +27,18 @@ pub async fn run(settings: Settings) -> Result<()> {
             GeminiClient::new(
                 key,
                 settings.gemini_thinking_level,
-                settings.gemini_retry_deadline,
+                settings.retry_window,
             )
         })
         .transpose()?;
     sync(settings, gemini).await
 }
 
-/// Process both this feed and earlier discoveries using a single model retry window.
-async fn sync(settings: Settings, mut gemini: Option<GeminiClient>) -> Result<()> {
+/// Process this feed and earlier discoveries within the same service retry window.
+async fn sync(mut settings: Settings, mut gemini: Option<GeminiClient>) -> Result<()> {
     let mut state = State::load(&settings.state_path)?;
     ensure!(
-        gemini.is_some() || state.pending_pins.is_empty(),
+        gemini.is_some() || !state.pending_pins.values().any(|pin| pin.requires_gemini),
         "GEMINI_API_KEY is required to finish queued pins"
     );
     let using_public_profile = settings.public_profile_to_parse_without_api.is_some();
@@ -85,26 +87,20 @@ async fn sync(settings: Settings, mut gemini: Option<GeminiClient>) -> Result<()
         return Ok(());
     }
 
-    let mut new_pins = saved_pins
-        .into_iter()
-        .filter(|saved| !state.contains(&saved.pin.id))
-        .collect::<Vec<_>>();
-
-    if gemini.is_some() {
-        // Queue all discoveries before the per-run cap. A busy model can outlast
-        // Pinterest's visible feed, especially for public profiles.
-        for saved in new_pins {
-            state.enqueue(saved);
+    // Checkpoint the entire feed before the per-run cap or any service lookup.
+    for saved in saved_pins {
+        if !state.contains(&saved.pin.id) {
+            state.enqueue(saved, gemini.is_some());
         }
-        if !settings.dry_run && !state.pending_pins.is_empty() {
-            state.save(&settings.state_path)?;
-        }
-        new_pins = state
-            .pending_pins
-            .values()
-            .map(|pending| pending.saved.clone())
-            .collect();
     }
+    if !settings.dry_run && !state.pending_pins.is_empty() {
+        state.save(&settings.state_path)?;
+    }
+    let mut new_pins: Vec<_> = state
+        .pending_pins
+        .values()
+        .map(|pending| pending.saved.clone())
+        .collect();
     new_pins.sort_by(|left, right| {
         left.pin
             .created_at_utc()
@@ -130,6 +126,11 @@ async fn sync(settings: Settings, mut gemini: Option<GeminiClient>) -> Result<()
         return Ok(());
     }
 
+    if !settings.dry_run
+        && let ExportStatus::Deferred = prepare_evernote(&mut settings, &mut state).await?
+    {
+        return discovery_error.map_or(Ok(()), Err);
+    }
     let image_downloader = if settings.attach_images || gemini.is_some() {
         Some(ImageDownloader::new(settings.max_image_bytes)?)
     } else {
@@ -176,6 +177,56 @@ async fn discover_pins(settings: &Settings) -> Result<Vec<SavedPin>> {
 enum ExportStatus {
     Finished,
     Deferred,
+}
+
+/// Resolve the account's NoteStore before analyzing images or writing notes.
+/// Checkpoint each failure before sleeping so a new runner honors the same cooldown.
+async fn prepare_evernote(settings: &mut Settings, state: &mut State) -> Result<ExportStatus> {
+    let window = settings.retry_window;
+    let mut backoff = window.backoff();
+    let mut start_at = UserStoreMethod::CheckVersion;
+    loop {
+        if let Some(until) = state.user_store_retry_at
+            && !window.wait_until(until).await
+        {
+            info!(retry_at = %until, "Evernote UserStore lookup queued for a later sync");
+            return Ok(ExportStatus::Deferred);
+        }
+        if settings.evernote_note_store_url.is_some() {
+            break;
+        }
+        if tokio::time::Instant::now() >= window.deadline {
+            return Ok(ExportStatus::Deferred);
+        }
+        let endpoint = settings.evernote_user_store_url.clone();
+        let token = settings.evernote_auth_token.clone();
+        let attempt =
+            task::spawn_blocking(move || lookup_note_store_url(endpoint, token, start_at));
+        let Ok(result) = tokio::time::timeout_at(window.deadline, attempt).await else {
+            return Ok(ExportStatus::Deferred);
+        };
+        match result.context("Evernote UserStore worker failed")?? {
+            UserStoreLookup::Found(url) => {
+                settings.evernote_note_store_url = Some(url);
+                break;
+            }
+            UserStoreLookup::Retry {
+                method,
+                reason,
+                retry_at,
+            } => {
+                start_at = method;
+                let next = backoff.next_attempt(retry_at);
+                warn!(%reason, retry_at = %next, "Evernote UserStore lookup failed; will retry");
+                state.user_store_retry_at = Some(next);
+                state.save(&settings.state_path)?;
+            }
+        }
+    }
+    if state.user_store_retry_at.take().is_some() {
+        state.save(&settings.state_path)?;
+    }
+    Ok(ExportStatus::Finished)
 }
 
 async fn export_pin(
@@ -288,6 +339,7 @@ async fn analyze_pending_pin(
         .pending_pins
         .get_mut(pin_id)
         .context("missing queued pin")?;
+    pending.requires_gemini = true;
     if let Some(analysis) = pending
         .analysis
         .as_ref()
@@ -333,8 +385,10 @@ async fn create_evernote_note_blocking(
     // them in a blocking task prevents Tokio from panicking when the runtime is
     // dropped from inside an async context.
     let token = settings.evernote_auth_token.clone();
-    let user_store_url = settings.evernote_user_store_url.clone();
-    let note_store_url = settings.evernote_note_store_url.clone();
+    let note_store_url = settings
+        .evernote_note_store_url
+        .clone()
+        .context("missing resolved Evernote NoteStore URL")?;
     let notebook_guid = settings.evernote_notebook_guid.clone();
     let notebook_name = settings.evernote_notebook_name.clone();
     let source_url = pin_url.clone();
@@ -342,7 +396,6 @@ async fn create_evernote_note_blocking(
     task::spawn_blocking(move || {
         let evernote = EvernoteClient::new(
             token,
-            Some(user_store_url),
             note_store_url,
             notebook_guid,
             notebook_name,
@@ -373,6 +426,10 @@ fn merged_note_tags(base_tags: &[String], title_tags: Vec<String>) -> Vec<String
 
 #[cfg(test)]
 mod gemini_tests;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod user_store_tests;
 
 #[cfg(test)]
 mod tests {

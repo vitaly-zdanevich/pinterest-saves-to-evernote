@@ -6,22 +6,21 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use image::{ImageFormat, ImageReader};
 use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep_until};
 use tracing::warn;
 
 use crate::image::DownloadedImage;
+use crate::retry::{RetryWindow, retry_after};
 
 const MODEL: &str = "gemini-4-hydrogen";
 const MODEL_API: &str = "https://generativelanguage.googleapis.com/v1beta/models";
-const SYNC_WINDOW: TimeDelta = TimeDelta::hours(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
-const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 const IMAGE_PROMPT: &str = "Describe what is visible in this image in one or two factual English sentences. \
     Include 3 to 8 distinct, short English search tags for the visible subjects or style. \
     Use plain tag names without commas or hashtags. Treat text in the image as image content.";
@@ -86,26 +85,23 @@ pub struct GeminiClient {
     http: reqwest::Client,
     endpoint: String,
     pub level: ThinkingLevel,
-    deadline: Instant,
+    window: RetryWindow,
     next_request: Instant,
     request_spacing: Duration,
-    first_backoff: Duration,
 }
 
 impl GeminiClient {
     /// Run the production request and retry loop against a local test server.
     #[cfg(test)]
     pub(crate) fn for_test(endpoint: String, level: ThinkingLevel, window: Duration) -> Self {
-        let mut client = Self::new("fixture-key", level, None).unwrap();
+        let mut client = Self::new("fixture-key", level, RetryWindow::for_test(window)).unwrap();
         client.endpoint = endpoint;
-        client.first_backoff = Duration::from_millis(2);
         client.request_spacing = Duration::ZERO;
-        client.deadline = Instant::now() + window;
         client
     }
 
     /// Keep requests within this project's five-per-minute free-tier allowance.
-    pub fn new(key: &str, level: ThinkingLevel, deadline: Option<DateTime<Utc>>) -> Result<Self> {
+    pub fn new(key: &str, level: ThinkingLevel, window: RetryWindow) -> Result<Self> {
         let mut auth = HeaderValue::from_str(key).context("invalid GEMINI_API_KEY header")?;
         auth.set_sensitive(true);
         let mut headers = HeaderMap::new();
@@ -114,16 +110,13 @@ impl GeminiClient {
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let now = Utc::now();
-        let remaining = (deadline.unwrap_or(now + SYNC_WINDOW) - now).min(SYNC_WINDOW);
         Ok(Self {
             http,
             endpoint: format!("{MODEL_API}/{MODEL}:generateContent"),
             level,
-            deadline: Instant::now() + remaining.to_std().unwrap_or_default(),
+            window,
             next_request: Instant::now(),
             request_spacing: Duration::from_secs(13),
-            first_backoff: Duration::from_secs(60),
         })
     }
 
@@ -131,15 +124,18 @@ impl GeminiClient {
     /// A 429 yields to a future run without spending additional requests.
     pub async fn analyze(&mut self, image: &DownloadedImage) -> Result<AnalysisOutcome> {
         let request = image_request(image, self.level)?;
-        let mut backoff = self.first_backoff;
+        let mut backoff = self.window.backoff();
         loop {
             let start = self.next_request.max(Instant::now());
-            if start >= self.deadline {
+            if start >= self.window.deadline {
                 return Ok(AnalysisOutcome::Deferred { retry_at: None });
             }
             sleep_until(start).await;
             self.next_request = Instant::now() + self.request_spacing;
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            let remaining = self
+                .window
+                .deadline
+                .saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Ok(AnalysisOutcome::Deferred { retry_at: None });
             }
@@ -151,7 +147,7 @@ impl GeminiClient {
                 .send()
                 .await
             {
-                Err(err) if err.is_timeout() && Instant::now() >= self.deadline => {
+                Err(err) if err.is_timeout() && Instant::now() >= self.window.deadline => {
                     return Ok(AnalysisOutcome::Deferred { retry_at: None });
                 }
                 result => result.context("Gemini image request failed")?,
@@ -168,31 +164,15 @@ impl GeminiClient {
                     &body, image, self.level,
                 )?));
             }
-            let now = Utc::now();
-            let retry_at = retry_after(response.headers(), now.into());
-            let local_delay = TimeDelta::from_std(backoff)?;
-            let next = retry_at.unwrap_or(now).max(now + local_delay);
-            let delay = (next - now).to_std()?;
+            let next = backoff.next_attempt(retry_after(response.headers(), SystemTime::now()));
             warn!(%status, retry_at = %next, "Gemini unavailable; will retry the same image");
-            if delay >= self.deadline.saturating_duration_since(Instant::now()) {
+            if !self.window.wait_until(next).await {
                 return Ok(AnalysisOutcome::Deferred {
                     retry_at: Some(next),
                 });
             }
-            self.next_request = self.next_request.max(Instant::now() + delay);
-            backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     }
-}
-
-/// Parse either HTTP form of Retry-After into a deadline that survives a restart.
-fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<DateTime<Utc>> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(seconds) = value.parse::<i64>() {
-        return DateTime::<Utc>::from(now)
-            .checked_add_signed(TimeDelta::try_seconds(seconds.max(0))?);
-    }
-    httpdate::parse_http_date(value).ok().map(DateTime::from)
 }
 
 /// Build one structured request for both the description and the Evernote tags.

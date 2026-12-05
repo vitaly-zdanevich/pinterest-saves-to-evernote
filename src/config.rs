@@ -2,9 +2,10 @@ use std::env;
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 
 use crate::gemini::ThinkingLevel;
+use crate::retry::RetryWindow;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PinterestFetchMode {
@@ -41,7 +42,7 @@ pub struct Settings {
     pub gemini_api_key: Option<String>,
     pub gemini_thinking_level: ThinkingLevel,
     /// The hosted job sets this UTC deadline before checkout and compilation.
-    pub gemini_retry_deadline: Option<DateTime<Utc>>,
+    pub retry_window: RetryWindow,
     pub max_image_bytes: u64,
     pub scrape_pin_comments: bool,
     pub max_pin_comments: usize,
@@ -139,14 +140,17 @@ impl Settings {
             attach_images: parse_bool_env("ATTACH_IMAGES", true)?,
             gemini_api_key: optional_env("GEMINI_API_KEY"),
             gemini_thinking_level: env_or("GEMINI_THINKING_LEVEL", "xhigh").parse()?,
-            gemini_retry_deadline: optional_env("GEMINI_RETRY_DEADLINE")
-                .map(|raw| {
-                    raw.parse()
-                        .ok()
-                        .and_then(DateTime::from_timestamp_secs)
-                        .ok_or_else(|| anyhow!("GEMINI_RETRY_DEADLINE must be a Unix timestamp"))
-                })
-                .transpose()?,
+            retry_window: RetryWindow::new(
+                optional_env("SYNC_RETRY_DEADLINE")
+                    .or_else(|| optional_env("GEMINI_RETRY_DEADLINE"))
+                    .map(|raw| {
+                        raw.parse()
+                            .ok()
+                            .and_then(DateTime::from_timestamp_secs)
+                            .ok_or_else(|| anyhow!("SYNC_RETRY_DEADLINE must be a Unix timestamp"))
+                    })
+                    .transpose()?,
+            ),
             max_image_bytes,
             scrape_pin_comments: parse_bool_env("SCRAPE_PIN_COMMENTS", true)?,
             max_pin_comments,
@@ -275,7 +279,7 @@ pub(crate) mod tests {
             attach_images: true,
             gemini_api_key: None,
             gemini_thinking_level: ThinkingLevel::Xhigh,
-            gemini_retry_deadline: None,
+            retry_window: RetryWindow::new(None),
             max_image_bytes: 25 * 1024 * 1024,
             scrape_pin_comments: true,
             max_pin_comments: 25,
