@@ -22,13 +22,33 @@ The default first run is intentionally a baseline run: it records all currently 
 
 Each note includes the pin title, description, alt text, Pinterest link, source link, image URL, board metadata, public comments when Pinterest exposes them, and the image itself when Pinterest returns a downloadable image URL. Pinterest API v5 does not expose comment bodies, so comments are fetched with the same unsupported public-page fallback used while API access is unavailable.
 
+## Gemini image descriptions and free quota
+
+Set the GitHub Actions secret `GEMINI_API_KEY` to enable image descriptions. For each new pin with an image, Google Gemini 4 Hydrogen returns a short description and 3–8 search tags together in one request. The note labels the result **AI description from Google Gemini 4 Hydrogen** and merges its tags with your configured tags and Pinterest hashtags. This also works with `ATTACH_IMAGES=false`. Set the repository variable `GEMINI_THINKING_LEVEL` to adjust the effort. The sync defaults to `xhigh` and also accepts `low`, `medium`, and `high`. [Google's thinking levels](https://aistudio.google.com/docs/thinking#thinking-levels)
+
+### How many images are free?
+
+**Up to 20 new images per day at `xhigh`** in the `pinterest-saves-to-evernote` project, with billing disabled. Google Cloud reported these limits for `gemini-4-hydrogen` on December 4, 2026. [Project quotas in Google Cloud](https://console.cloud.google.com/apis/api/generativelanguage.googleapis.com/quotas?project=pinterest-saves-to-evernote) · [Hydrogen free-tier pricing](https://aistudio.google.com/docs/pricing#gemini-4-hydrogen)
+
+| Project limit | Free allowance |
+| --- | ---: |
+| Requests per day | 20 |
+| Requests per minute | 5 |
+| Input tokens per minute | 250,000 |
+
+One request covers both the description and tags. Dry runs, retries counted by Google, and other clients using the project's Hydrogen quota can reduce the number of completed images. Baseline pins and pins without an image use zero Gemini requests. Daily quotas reset at **midnight Pacific time**. Google can change these limits. Select your project and the Hydrogen row in AI Studio for current usage and limits. [Rate limits in AI Studio](https://aistudio.google.com/rate-limit) · [Google's rate-limit documentation](https://aistudio.google.com/docs/rate-limits)
+
+### What happens during an outage?
+
+The sync saves each new pin and its source image URL before analysis. On HTTP 503, it retries the same image and effort after 1, 2, 4, 8, and 16 minutes, then every 30 minutes. A longer `Retry-After` from Google takes precedence. Each hourly job has a shared five-hour retry window within GitHub's six-hour job limit. On reaching the window or receiving HTTP 429, the sync keeps the pin queued for a later scheduled run. Retries can continue across days while the schedule runs and the saved state and source image are available. After Gemini succeeds, the sync saves the description and tags before exporting to Evernote so it can reuse them if Evernote fails. [Google's troubleshooting guide](https://aistudio.google.com/docs/troubleshooting) · [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits#existing-system-limits)
+
 ## GitHub Actions Schedule
 
 The scheduled sync workflow in `.github/workflows/scheduled-sync.yml` runs hourly at minute `:19`, offset from the top of the hour to avoid GitHub Actions schedule congestion. GitHub documents that scheduled workflows can be delayed during high load, that the start of every hour is a high-load time, and that queued jobs can be dropped when load is high enough. See GitHub's [`schedule` event documentation](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule). The workflow can also be started manually from the GitHub Actions tab.
 
 The hourly schedule is conservative for GitHub Actions reliability. If you use the unsupported public-profile fallback, remember that Pinterest currently exposes only a small recent public list there, so very active accounts may need a more frequent external scheduler.
 
-The `sync` job keeps `state/state.json` in the GitHub Actions cache and uploads it as a workflow artifact after each run. This is enough for one personal scheduled job; do not run multiple schedules for the same Pinterest/Evernote account in parallel.
+The `sync` job keeps `state/state.json` in the GitHub Actions cache and uploads it as a workflow artifact after each run. If the cache has been evicted, it restores the most recent available checkpoint from this sync workflow on the same branch. Run a single schedule per Pinterest/Evernote account so it can update the state in order.
 
 The CI workflow in `.github/workflows/ci.yml` runs tests and SonarCloud analysis on push and pull requests. The SonarCloud job generates Rust LCOV coverage with `cargo-llvm-cov` and imports `coverage/lcov.info`. Both workflows opt into Node.js 24 for JavaScript actions.
 

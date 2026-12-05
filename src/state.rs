@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -6,12 +6,29 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::gemini::ImageAnalysis;
+use crate::pinterest::SavedPin;
+
+/// Snapshot of a discovered pin, retained until Evernote confirms note creation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PendingPin {
+    pub saved: SavedPin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<ImageAnalysis>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
     /// Pinterest pin ids that were already baseline-marked or exported to Evernote.
     #[serde(default)]
     pub processed_pin_ids: BTreeSet<String>,
+    /// Keep discoveries across quota resets, runner timeouts and feed pagination.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_pins: BTreeMap<String, PendingPin>,
+    /// Earliest next attempt after our backoff or Google's Retry-After deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_retry_at: Option<DateTime<Utc>>,
     /// Set on the first successful baseline/import run.
     pub initialized_at: Option<DateTime<Utc>>,
     /// Updated after a successful sync, including runs with no new pins.
@@ -60,21 +77,65 @@ impl State {
     }
 
     pub fn is_initialized(&self) -> bool {
-        self.initialized_at.is_some() || !self.processed_pin_ids.is_empty()
+        self.initialized_at.is_some()
+            || !self.processed_pin_ids.is_empty()
+            || !self.pending_pins.is_empty()
     }
 
     pub fn contains(&self, pin_id: &str) -> bool {
         self.processed_pin_ids.contains(pin_id)
     }
 
+    /// Preserve the first image snapshot across feed changes and fill missing images.
+    pub fn enqueue(&mut self, saved: SavedPin) {
+        let id = saved.pin.id.clone();
+        if let Some(pending) = self.pending_pins.get_mut(&id) {
+            if pending.saved.pin.best_image_url().is_none() {
+                pending.saved = saved;
+            }
+        } else {
+            self.pending_pins.insert(
+                id,
+                PendingPin {
+                    saved,
+                    analysis: None,
+                },
+            );
+        }
+    }
+
     pub fn mark_processed(&mut self, pin_id: impl Into<String>) {
-        self.processed_pin_ids.insert(pin_id.into());
+        let pin_id = pin_id.into();
+        self.pending_pins.remove(&pin_id);
+        self.processed_pin_ids.insert(pin_id);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_state_accepts_a_pending_pin_and_keeps_its_original_image() {
+        let mut state: State = serde_json::from_str(r#"{"processedPinIds":["old"]}"#).unwrap();
+        assert!(state.contains("old"));
+        assert!(state.pending_pins.is_empty());
+        let saved = |media| {
+            serde_json::from_value(serde_json::json!({
+                "pin": {"id": "new", "media": media}, "board": null, "section": null
+            }))
+            .unwrap()
+        };
+        state.enqueue(saved(serde_json::Value::Null));
+        state.enqueue(saved(
+            serde_json::json!({"url":"https://example.com/original.jpg"}),
+        ));
+        state.enqueue(saved(serde_json::Value::Null));
+        assert_eq!(
+            state.pending_pins["new"].saved.pin.best_image_url(),
+            Some("https://example.com/original.jpg")
+        );
+    }
 
     #[test]
     fn saves_and_loads_state() {

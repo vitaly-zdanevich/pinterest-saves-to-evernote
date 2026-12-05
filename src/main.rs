@@ -1,5 +1,6 @@
 mod config;
 mod evernote_client;
+mod gemini;
 mod image;
 mod note;
 mod pinterest;
@@ -10,6 +11,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::config::Settings;
+
+/// Identify this release in outbound requests and in notes created by the sync.
+const CLIENT_NAME: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Parser)]
 #[command(version, about)]

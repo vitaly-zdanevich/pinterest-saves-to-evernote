@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Effective date: June 15, 2026
+Effective date: December 5, 2026
 
 Pinterest Saves to Evernote is an open-source personal sync tool. It reads Pinterest data from the account you configure and creates Evernote notes in the Evernote account you configure.
 
@@ -9,13 +9,13 @@ Pinterest Saves to Evernote is an open-source personal sync tool. It reads Pinte
 When you run this tool, it may access:
 
 - Pinterest account, board, and Pin metadata, including titles, descriptions, image URLs, source links, board names, author information, and save times.
-- Pinterest images, when image attachment is enabled.
+- Pinterest images, when image attachment or Gemini image descriptions are enabled.
 - Public Pinterest Pin comments, when comment scraping is enabled.
 - Evernote account metadata needed to create notes and find the selected notebook.
 
 ## How Data Is Used
 
-The data is used only to create Evernote notes from newly saved Pinterest Pins. One Evernote note is created per new Pin.
+The sync uses this data to create one Evernote note per newly saved Pinterest Pin.
 
 This project does not sell data, use data for advertising, or send data to any analytics service.
 
@@ -23,7 +23,7 @@ This project does not sell data, use data for advertising, or send data to any a
 
 This project does not operate a hosted server.
 
-If you run it through GitHub Actions, credentials are stored in your own GitHub repository secrets, and sync state is stored in your own GitHub Actions cache or artifacts. The sync state contains processed Pinterest Pin IDs and timestamps so the tool can avoid creating duplicate notes.
+If you run it through GitHub Actions, credentials are stored in your own GitHub repository secrets, and sync state is stored in your own GitHub Actions cache or artifacts. The sync state contains processed Pin IDs and timestamps. With Gemini enabled, it also holds pending Pin metadata, including image URLs, and any generated descriptions and tags until the corresponding notes are created. People with access to the workflow artifacts can read this state.
 
 Pinterest and Evernote tokens may also be stored locally if you run the tool on your own machine.
 
@@ -33,6 +33,7 @@ Data is sent only to services required for the sync:
 
 - Pinterest, to read Pins and related metadata.
 - Evernote, to create notes.
+- Google, when you enable Gemini, to describe the image and suggest tags. The request contains the image and a fixed prompt. Depending on the terms that apply in your region, Google may use free-tier inputs and responses to improve its products, including through human review. [Gemini API terms for unpaid services](https://aistudio.google.com/docs/terms#unpaid-services)
 - GitHub Actions, if you choose to run the scheduled workflow there.
 
 ## Deleting Data and Revoking Access

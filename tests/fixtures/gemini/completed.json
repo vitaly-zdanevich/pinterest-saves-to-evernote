@@ -1,0 +1,10 @@
+{
+  "modelVersion": "gemini-4-hydrogen",
+  "candidates": [{
+    "finishReason": "STOP",
+    "content": {"role": "model", "parts": [
+      {"thought": true, "text": "This must not appear in a note."},
+      {"text": "{\"description\":\"A red circle & a blue square.\",\"tags\":[\"circle\",\"square\",\"geometry\"]}"}
+    ]}
+  }]
+}

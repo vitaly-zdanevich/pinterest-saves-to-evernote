@@ -12,9 +12,9 @@ use reqwest::blocking::Client as ReqwestClient;
 use thrift::protocol::{TBinaryInputProtocol, TBinaryOutputProtocol};
 use thrift::transport::{ReadHalf, TIoChannel, WriteHalf};
 
+use crate::CLIENT_NAME;
 use crate::image::DownloadedImage;
 
-const CLIENT_NAME: &str = "pinterest-saves-to-evernote/0.1";
 const DEFAULT_USER_STORE_URL: &str = "https://www.evernote.com/edam/user";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 

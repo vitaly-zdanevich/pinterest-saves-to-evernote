@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 env:
@@ -17,12 +18,16 @@ jobs:
   sync:
     name: Sync
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     container: rust:1.95
     concurrency:
       group: pinterest-saves-to-evernote-sync
       cancel-in-progress: false
 
     steps:
+      - name: Reserve time for saving sync state
+        run: echo "GEMINI_RETRY_DEADLINE=$(date -u -d '+5 hours' +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@v6
 
@@ -41,9 +46,45 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: state
-          key: pinterest-saves-to-evernote-state-${{ github.run_id }}
+          key: pinterest-saves-to-evernote-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             pinterest-saves-to-evernote-state-
+
+      - name: Find the latest sync checkpoint if the cache was evicted
+        id: checkpoint
+        if: hashFiles('state/state.json') == ''
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const branch = context.ref.replace('refs/heads/', '');
+            const repo = context.repo;
+            const pages = github.paginate.iterator(github.rest.actions.listArtifactsForRepo, {
+              ...repo, per_page: 100
+            });
+            for await (const { data } of pages) {
+              for (const artifact of data) {
+                const run = artifact.workflow_run;
+                if (artifact.expired || !run || run.head_branch !== branch ||
+                    run.head_repository_id !== run.repository_id ||
+                    !new RegExp('^pinterest-state-' + run.id + '(-[0-9]+)?$').test(artifact.name)) continue;
+                const { data: workflow } = await github.rest.actions.getWorkflowRun({ ...repo, run_id: run.id });
+                if (workflow.path === '.github/workflows/scheduled-sync.yml' &&
+                    ['schedule', 'workflow_dispatch'].includes(workflow.event)) {
+                  core.setOutput('name', artifact.name);
+                  core.setOutput('run', run.id);
+                  return;
+                }
+              }
+            }
+
+      - name: Restore sync checkpoint from artifact
+        if: steps.checkpoint.outputs.name != ''
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.checkpoint.outputs.run }}
+          name: ${{ steps.checkpoint.outputs.name }}
+          path: state
 
       - name: Sync Pinterest saves to Evernote
         run: cargo run --locked -- sync
@@ -60,6 +101,8 @@ jobs:
           EVERNOTE_NOTEBOOK_GUID: ${{ secrets.EVERNOTE_NOTEBOOK_GUID }}
           EVERNOTE_NOTEBOOK_NAME: ${{ vars.EVERNOTE_NOTEBOOK_NAME }}
           EVERNOTE_TAGS: ${{ vars.EVERNOTE_TAGS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_THINKING_LEVEL: ${{ vars.GEMINI_THINKING_LEVEL || 'xhigh' }}
           PINTEREST_BOARD_IDS: ${{ vars.PINTEREST_BOARD_IDS }}
           PINTEREST_FETCH_MODE: ${{ vars.PINTEREST_FETCH_MODE }}
           PINTEREST_INCLUDE_SECTIONS: ${{ vars.PINTEREST_INCLUDE_SECTIONS }}
@@ -72,22 +115,18 @@ jobs:
           MAX_PIN_COMMENTS: ${{ vars.MAX_PIN_COMMENTS }}
           DRY_RUN: ${{ vars.DRY_RUN }}
 
-      - name: Ensure state directory exists
-        if: always()
-        run: mkdir -p state
-
       - name: Save sync state
-        if: always()
+        if: always() && hashFiles('state/state.json') != ''
         uses: actions/cache/save@v5
         with:
           path: state
-          key: pinterest-saves-to-evernote-state-${{ github.run_id }}
+          key: pinterest-saves-to-evernote-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload sync state artifact
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: pinterest-state-${{ github.run_id }}
+          name: pinterest-state-${{ github.run_id }}-${{ github.run_attempt }}
           path: state/state.json
           if-no-files-found: ignore
           retention-days: 90

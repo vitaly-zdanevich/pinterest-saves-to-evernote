@@ -3,7 +3,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use url::Url;
 
-const CLIENT_NAME: &str = "pinterest-saves-to-evernote/0.1";
+use crate::CLIENT_NAME;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]

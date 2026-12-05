@@ -5,16 +5,16 @@ use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, COOKIE, HeaderMap, HeaderValue, REFERER, SET_COOKIE, USER_AGENT};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 use url::Url;
 
+use crate::CLIENT_NAME;
 use crate::config::{PinterestFetchMode, Settings};
 use crate::note;
 
-const CLIENT_NAME: &str = "pinterest-saves-to-evernote/0.1";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Pinterest's comment endpoints return only a numeric `user.id` unless the
@@ -39,7 +39,7 @@ struct ApiPage<T> {
     bookmark: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PinterestBoard {
     pub id: String,
     #[serde(default)]
@@ -48,7 +48,7 @@ pub struct PinterestBoard {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PinterestBoardSection {
     pub id: String,
     #[serde(default)]
@@ -57,7 +57,7 @@ pub struct PinterestBoardSection {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PinterestBoardOwner {
     #[serde(default)]
     pub username: Option<String>,
@@ -65,7 +65,7 @@ pub struct PinterestBoardOwner {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PinterestImage {
     #[serde(default)]
     pub url: Option<String>,
@@ -87,7 +87,7 @@ impl PinterestImage {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PinterestMedia {
     #[serde(default)]
     pub media_type: Option<String>,
@@ -99,7 +99,7 @@ pub struct PinterestMedia {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PinterestPin {
     pub id: String,
     #[serde(default)]
@@ -166,7 +166,7 @@ impl PinterestPin {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SavedPin {
     pub pin: PinterestPin,
     pub board: Option<PinterestBoard>,

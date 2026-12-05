@@ -2,6 +2,7 @@ use chrono::{DateTime, Datelike};
 use html_escape::{encode_double_quoted_attribute, encode_safe};
 use serde_json::{Map, Value};
 
+use crate::gemini::ImageAnalysis;
 use crate::image::DownloadedImage;
 use crate::pinterest::{PinterestBoard, SavedPin};
 
@@ -37,7 +38,12 @@ pub fn pin_hashtags(saved: &SavedPin) -> Vec<String> {
     tags
 }
 
-pub fn enml(saved: &SavedPin, image: Option<&DownloadedImage>) -> String {
+/// Render the original Pinterest metadata and any separately attributed AI description.
+pub fn enml(
+    saved: &SavedPin,
+    image: Option<&DownloadedImage>,
+    analysis: Option<&ImageAnalysis>,
+) -> String {
     // Evernote stores note bodies as ENML, an XHTML subset. Every value that comes
     // from Pinterest must be escaped before being inserted into the document.
     let description_without_hashtags = saved
@@ -46,6 +52,9 @@ pub fn enml(saved: &SavedPin, image: Option<&DownloadedImage>) -> String {
         .as_deref()
         .and_then(clean_description_without_hashtags);
     let description = multiline_field("Description", description_without_hashtags.as_deref());
+    let ai_description = analysis
+        .map(|result| multiline_field(&result.attribution(), Some(&result.description)))
+        .unwrap_or_default();
     let alt_text = multiline_field("Alt text", saved.pin.alt_text.as_deref());
     let section = saved
         .section
@@ -76,6 +85,7 @@ pub fn enml(saved: &SavedPin, image: Option<&DownloadedImage>) -> String {
 <en-note>
 {image_markup}
 {description}
+{ai_description}
 {alt_text}
 {board}
 {section}
@@ -484,7 +494,7 @@ mod tests {
             ]
         );
 
-        let enml = enml(&saved, None);
+        let enml = enml(&saved, None, None);
         assert!(!enml.contains("Y2k older brother core wallpaper"));
         assert!(!enml.contains("#olderbrothercore"));
         assert!(!enml.contains("#olderbrother"));
@@ -500,7 +510,7 @@ mod tests {
             vec!["пушин".to_string(), "щп".to_string(), "жвачки".to_string(),]
         );
 
-        let enml = enml(&saved, None);
+        let enml = enml(&saved, None, None);
         assert!(!enml.contains("<b>Description:</b>"));
         assert!(!enml.contains("#пушин"));
         assert!(!enml.contains("#щп"));
@@ -516,7 +526,7 @@ mod tests {
             vec!["уют".to_string(), "room".to_string()]
         );
 
-        let enml = enml(&saved, None);
+        let enml = enml(&saved, None, None);
         assert!(enml.contains("<b>Description:</b> Cozy room"));
         assert!(!enml.contains("#уют"));
         assert!(!enml.contains("#room"));
@@ -543,7 +553,7 @@ mod tests {
             .extra
             .insert("public_comment_count".to_string(), Value::from(0));
 
-        let enml = enml(&saved, None);
+        let enml = enml(&saved, None, None);
 
         assert!(!enml.contains("Pinterest comments"));
     }
@@ -723,7 +733,7 @@ mod tests {
             file_name: "example.jpg".to_string(),
         };
 
-        let enml = enml(&saved, Some(&image));
+        let enml = enml(&saved, Some(&image), None);
 
         assert!(enml.contains("<en-media type=\"image/jpeg\" hash=\"abcd\" />"));
         assert!(enml.contains("<b>Section:</b> section-1"));
@@ -794,7 +804,7 @@ mod tests {
             section: None,
         };
 
-        let enml = enml(&saved, None);
+        let enml = enml(&saved, None, None);
 
         assert!(!enml.contains("Pin ID"));
         assert!(!enml.contains("Pinterest pin"));
