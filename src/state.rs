@@ -218,9 +218,12 @@ mod tests {
         assert_eq!(probe(), "present=false\n");
         State::default().save(&path).unwrap();
         assert_eq!(probe(), "present=true\n");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(probe(), "present=true\n");
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o000
+        );
     }
 
     #[test]
